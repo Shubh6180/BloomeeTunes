@@ -1,0 +1,111 @@
+name: "Build iOS IPA"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ios-ipa-build
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.47.7'
+
+jobs:
+  build-ios:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: System Info
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          which pod && pod --version || echo "pod missing"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install Dependencies
+        run: |
+          flutter --version
+          rustc --version
+          cargo --version
+          rustup target list --installed
+          flutter pub get --enforce-lockfile
+
+      - name: Extract Version
+        run: |
+          VERSION=$(awk '/^version:/ { split($2, parts, "+"); print parts[1]; exit }' pubspec.yaml)
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Version: $VERSION"
+
+      - name: Build iOS Release App (No Codesign)
+        run: |
+          flutter build ios --release --no-codesign --build-number "$GITHUB_RUN_NUMBER" --verbose 2>&1 | tee /tmp/flutter_build_ios.log
+
+      - name: Inspect App Bundle & Package Unsigned IPA
+        run: |
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          test -d "$APP_PATH"
+          echo "--- Runner.app Contents ---"
+          ls -la "$APP_PATH"
+          echo "--- Frameworks ---"
+          ls -la "$APP_PATH/Frameworks" || true
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_PATH/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP_PATH/Info.plist")
+          echo "Executable: $EXEC_NAME"
+          echo "Archs: $(lipo -archs "$APP_PATH/$EXEC_NAME")"
+          echo "--- Info.plist summary ---"
+          /usr/libexec/PlistBuddy \
+            -c "Print :CFBundleDisplayName" \
+            -c "Print :CFBundleIdentifier" \
+            -c "Print :CFBundleShortVersionString" \
+            -c "Print :CFBundleVersion" \
+            -c "Print :MinimumOSVersion" \
+            -c "Print :UIBackgroundModes" \
+            "$APP_PATH/Info.plist"
+
+          mkdir -p dist
+          STAGING="/tmp/bloomee_ipa_staging"
+          rm -rf "$STAGING"
+          mkdir -p "$STAGING/Payload"
+          ditto "$APP_PATH" "$STAGING/Payload/Runner.app"
+          IPA_NAME="bloomee_tunes_ios_arm64_unsigned_v${VERSION}+${GITHUB_RUN_NUMBER}.ipa"
+          IPA_PATH="$GITHUB_WORKSPACE/dist/$IPA_NAME"
+          (cd "$STAGING" && zip -r -9 -y "$IPA_PATH" Payload > /dev/null)
+          rm -rf "$STAGING"
+          ls -lh "$IPA_PATH"
+          shasum -a 256 "$IPA_PATH"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bloomee-iOS-IPA
+          path: dist/*.ipa
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+      - name: Upload Build Log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutter-build-ios-log
+          path: /tmp/flutter_build_ios.log
+          if-no-files-found: ignore
